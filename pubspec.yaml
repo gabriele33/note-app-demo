@@ -26,3 +26,4 @@ flutter_launcher_icons:
   image_path: "assets/icon.png"
   adaptive_icon_background: "#14213D"
   adaptive_icon_foreground: "assets/icon_fg.png"
+
