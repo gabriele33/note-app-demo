@@ -17,10 +17,26 @@ import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 
 // ====== DA MODIFICARE A PIACIMENTO ======
-const paypalEmail = 'tua.email@paypal.it'; // <-- Inserisci qui la tua email PayPal
+String paypalEmail = 'games77@tiscali.it'; // Email di base (si aggiorna anche da contatto.txt)
+const contattoUrl = 'https://githubusercontent.com';
 const demoDays = 30; // Durata della demo in giorni
 const promoText = 'AHT the best 2026  |  Versione DEMO (30 giorni)';
 // =========================================
+
+Future<void> fetchRemoteEmail() async {
+  try {
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 4);
+    final req = await client.getUrl(Uri.parse('$contattoUrl?t=${DateTime.now().millisecondsSinceEpoch}'));
+    final res = await req.close();
+    if (res.statusCode == 200) {
+      final text = (await res.transform(utf8.decoder).join()).trim();
+      if (text.contains('@') && text.length < 100) {
+        paypalEmail = text;
+      }
+    }
+    client.close();
+  } catch (_) {}
+}
 
 const appTitle = 'NOTE-APP DEMO by AHT the best 2026';
 const navy = Color(0xFF14213D);
@@ -150,6 +166,7 @@ Future<void> main() async {
 
   await checkDemoStatus();
   await loadLocalNotes();
+  fetchRemoteEmail();
   runApp(const NoteApp());
 }
 
@@ -634,6 +651,7 @@ class _NotesPageState extends State<NotesPage> {
   Future<void> refresh() async {
     await checkDemoStatus();
     await loadLocalNotes();
+    await fetchRemoteEmail();
     if (mounted) setState(() {});
     for (final n in localNotes.where((x) => x['deleted_at'] == null)) {
       try {
@@ -771,7 +789,9 @@ class _NotesPageState extends State<NotesPage> {
     refresh();
   }
 
-  void supportDialog() {
+  Future<void> supportDialog() async {
+    await fetchRemoteEmail();
+    if (!mounted) return;
     showDialog(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -809,7 +829,7 @@ class _NotesPageState extends State<NotesPage> {
               label: const Text('Esporta note')),
           TextButton(
               onPressed: () {
-                Clipboard.setData(const ClipboardData(text: paypalEmail));
+                Clipboard.setData(ClipboardData(text: paypalEmail));
                 Navigator.pop(ctx);
                 toast(context, 'Email copiata!');
               },
