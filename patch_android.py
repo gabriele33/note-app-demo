@@ -18,8 +18,7 @@ if 'RECORD_AUDIO' not in s:
             <intent-filter><action android:name="android.intent.action.BOOT_COMPLETED"/></intent-filter>
         </receiver>
     </application>'''
-    s=s.replace('</application>',rec,1)
-    s=re.sub(r'android:label="[^"]*"','android:label="NOTE-APP"',s,1)
+    s=re.sub(r'android:label="[^"]*"','android:label="NOTE-APP DEMO"',s,1)
     open(m,'w',encoding='utf8').write(s); print('Manifest aggiornato')
 for g in ['android/app/build.gradle','android/app/build.gradle.kts']:
     if not os.path.exists(g): continue
