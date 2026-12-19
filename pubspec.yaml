@@ -1,0 +1,34 @@
+name: note_app
+description: NOTE-APP by AHT the best 2026
+publish_to: 'none'
+version: 1.0.0+1
+environment:
+  sdk: '>=3.3.0 <4.0.0'
+dependencies:
+  flutter:
+    sdk: flutter
+  supabase_flutter: ^2.5.0
+  shared_preferences: ^2.2.3
+  android_id: ^0.4.0
+  speech_to_text: ^7.0.0
+  flutter_local_notifications: ^17.2.2
+  timezone: ^0.9.4
+  local_auth: ^2.3.0
+  flutter_secure_storage: ^9.2.2
+  cryptography: ^2.7.0
+  wakelock_plus: ^1.2.8
+dev_dependencies:
+  flutter_launcher_icons: ^0.13.1
+flutter:
+  uses-material-design: true
+flutter_launcher_icons:
+  android: true
+  ios: false
+  image_path: "assets/icon.png"
+  adaptive_icon_background: "#14213D"
+  adaptive_icon_foreground: "assets/icon_fg.png"
+  web:
+    generate: true
+    image_path: "assets/icon.png"
+    background_color: "#14213D"
+    theme_color: "#14213D"
