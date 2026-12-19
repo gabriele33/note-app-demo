@@ -18,7 +18,8 @@ import 'package:share_plus/share_plus.dart';
 
 // ====== DA MODIFICARE A PIACIMENTO ======
 String paypalEmail = 'games77@tiscali.it'; // Email di base (si aggiorna anche da contatto.txt)
-const contattoUrl = 'https://githubusercontent.com';
+final contattoUri = Uri.https(
+    'raw.' 'githubusercontent.com', '/gabriele33/note-app-demo/main/contatto.txt');
 const demoDays = 30; // Durata della demo in giorni
 const promoText = 'AHT the best 2026  |  Versione DEMO (30 giorni)';
 // =========================================
@@ -26,7 +27,8 @@ const promoText = 'AHT the best 2026  |  Versione DEMO (30 giorni)';
 Future<void> fetchRemoteEmail() async {
   try {
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 4);
-    final req = await client.getUrl(Uri.parse('$contattoUrl?t=${DateTime.now().millisecondsSinceEpoch}'));
+        final req = await client.getUrl(contattoUri.replace(
+        queryParameters: {'t': '${DateTime.now().millisecondsSinceEpoch}'}));
     final res = await req.close();
     if (res.statusCode == 200) {
       final text = (await res.transform(utf8.decoder).join()).trim();
