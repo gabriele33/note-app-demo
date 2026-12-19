@@ -1,0 +1,31 @@
+name: Crea APK Demo
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Prepara progetto Android Demo
+        run: |
+          mkdir /tmp/keep && cp -r lib pubspec.yaml /tmp/keep/
+          flutter create --platforms=android --org com.aht --project-name note_app_demo .
+          rm -rf lib pubspec.yaml && cp -r /tmp/keep/lib /tmp/keep/pubspec.yaml .
+          python3 patch_android.py
+          flutter pub get
+          dart run flutter_launcher_icons
+      - name: Costruisci APK Demo
+        run: flutter build apk --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NOTE-APP-DEMO-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
