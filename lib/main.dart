@@ -1,13 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math' show Random;
 import 'dart:typed_data';
-import 'package:flutter/foundation.dart' show kIsWeb, compute;
-import 'package:cryptography/cryptography.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:supabase_flutter/supabase_flutter.dart';
-import 'package:android_id/android_id.dart';
 import 'package:speech_to_text/speech_to_text.dart' as stt;
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:timezone/data/latest_all.dart' as tzdata;
@@ -16,21 +13,23 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:local_auth/local_auth.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:share_plus/share_plus.dart';
 
-// ====== DA MODIFICARE ======
-const supabaseUrl = 'https://ylwfnrnwtreoxxrpsvpp.supabase.co';
-const supabaseKey = 'sb_publishable_eg9RWDF7wif54LDYnxQnKQ_0ExtVxHo';
-const promoText = 'AHT the best 2026  |  Scrivi, parla, ricorda.'; // la tua "pubblicità" in basso
-// ===========================
+// ====== DA MODIFICARE A PIACIMENTO ======
+const paypalEmail = 'tua.email@paypal.it'; // <-- Inserisci qui la tua email PayPal
+const demoDays = 30; // Durata della demo in giorni
+const promoText = 'AHT the best 2026  |  Versione DEMO (30 giorni)';
+// =========================================
 
-const appTitle = 'NOTE-APP by AHT the best 2026';
+const appTitle = 'NOTE-APP DEMO by AHT the best 2026';
 const navy = Color(0xFF14213D);
 const noteColors = [
   Color(0xFFFFE27A), Color(0xFFFFB38A), Color(0xFFF7A8C4),
   Color(0xFF9CCBF5), Color(0xFFA9DDA9), Color(0xFFD1B3E8),
 ];
 const colorNames = ['Giallo', 'Arancio', 'Rosa', 'Azzurro', 'Verde', 'Viola'];
-const trashMax = 200; // note massime nel cestino: oltre, le piu' vecchie si cancellano da sole
+const trashMax = 200;
 
 const sounds = <String, String>{
   'campana3': 'Campana x3 (predefinito)',
@@ -41,31 +40,91 @@ const sounds = <String, String>{
 };
 String soundKey = 'campana3';
 bool vibrate = true;
-String deviceId = '';
 final notif = FlutterLocalNotificationsPlugin();
+
+// ====== STATO DEMO (30 giorni anti-manomissione orologio) ======
+int demoDaysLeft = demoDays;
+bool demoClockTampered = false;
+bool get isDemoExpired => demoDaysLeft <= 0 || demoClockTampered;
 
 // ====== BLOCCO APP (password + impronta) ======
 const secure = FlutterSecureStorage();
 final localAuth = LocalAuthentication();
-String? appPin; // null = blocco disattivato
-bool useFinger = true; // usa l'impronta se disponibile
-bool bioOk = false; // il telefono ha un'impronta registrata
-bool authing = false; // true mentre e' aperta la finestra dell'impronta
+String? appPin;
+bool useFinger = true;
+bool bioOk = false;
+bool authing = false;
 final lockedNotifier = ValueNotifier<bool>(false);
-const lockGraceSeconds = 15; // sotto questi secondi in background non richiede la password
-SupabaseClient get db => Supabase.instance.client;
+const lockGraceSeconds = 15;
+
+// ====== ARCHIVIO LOCALE NOTE ======
+List<Map<String, dynamic>> localNotes = [];
+
+Future<void> loadLocalNotes() async {
+  try {
+    final pr = await SharedPreferences.getInstance();
+    final raw = pr.getString('demo_notes_v1');
+    if (raw != null && raw.isNotEmpty) {
+      final list = jsonDecode(raw) as List;
+      localNotes = list.map((e) => Map<String, dynamic>.from(e as Map)).toList();
+    }
+  } catch (_) {}
+}
+
+Future<void> saveLocalNotes() async {
+  try {
+    final pr = await SharedPreferences.getInstance();
+    await pr.setString('demo_notes_v1', jsonEncode(localNotes));
+  } catch (_) {}
+}
+
+Future<void> checkDemoStatus() async {
+  final nowMs = DateTime.now().millisecondsSinceEpoch;
+  String? startStr;
+  String? lastStr;
+  try {
+    startStr = await secure.read(key: 'demo_start_ms');
+    lastStr = await secure.read(key: 'demo_last_ms');
+  } catch (_) {}
+
+  final pr = await SharedPreferences.getInstance();
+  startStr ??= pr.getString('demo_start_ms');
+  lastStr ??= pr.getString('demo_last_ms');
+
+  int startMs = int.tryParse(startStr ?? '') ?? nowMs;
+  int lastMs = int.tryParse(lastStr ?? '') ?? nowMs;
+
+  if (startStr == null) {
+    try {
+      await secure.write(key: 'demo_start_ms', value: '$nowMs');
+      await secure.write(key: 'demo_last_ms', value: '$nowMs');
+    } catch (_) {}
+    await pr.setString('demo_start_ms', '$nowMs');
+    await pr.setString('demo_last_ms', '$nowMs');
+    demoDaysLeft = demoDays;
+    return;
+  }
+
+  // Controllo anti-manomissione orologio (tolleranza 2 ore per cambio fuso/ora legale)
+  if (nowMs + 7200000 < lastMs) {
+    demoClockTampered = true;
+    demoDaysLeft = 0;
+    return;
+  }
+
+  if (nowMs > lastMs) {
+    try {
+      await secure.write(key: 'demo_last_ms', value: '$nowMs');
+    } catch (_) {}
+    await pr.setString('demo_last_ms', '$nowMs');
+  }
+
+  final elapsedDays = ((nowMs - startMs) / (1000 * 60 * 60 * 24)).floor();
+  demoDaysLeft = demoDays - elapsedDays;
+}
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  if (kIsWeb) {
-    deviceId = 'web';
-  } else {
-    try {
-      deviceId = (await const AndroidId().getId()) ?? 'unknown';
-    } catch (_) {
-      deviceId = 'unknown';
-    }
-  }
   try {
     final pr = await SharedPreferences.getInstance();
     soundKey = pr.getString('sound') ?? 'campana3';
@@ -82,16 +141,15 @@ Future<void> main() async {
   } catch (_) {}
   lockedNotifier.value = appPin != null;
   tzdata.initializeTimeZones();
-  if (!kIsWeb) {
-    await notif.initialize(const InitializationSettings(
-        android: AndroidInitializationSettings('@mipmap/ic_launcher')));
-    final a = notif.resolvePlatformSpecificImplementation<
-        AndroidFlutterLocalNotificationsPlugin>();
-    await a?.requestNotificationsPermission();
-    await a?.requestExactAlarmsPermission();
-  }
-  await Supabase.initialize(
-      url: supabaseUrl, anonKey: supabaseKey, headers: {'x-device-id': deviceId});
+  await notif.initialize(const InitializationSettings(
+      android: AndroidInitializationSettings('@mipmap/ic_launcher')));
+  final a = notif.resolvePlatformSpecificImplementation<
+      AndroidFlutterLocalNotificationsPlugin>();
+  await a?.requestNotificationsPermission();
+  await a?.requestExactAlarmsPermission();
+
+  await checkDemoStatus();
+  await loadLocalNotes();
   runApp(const NoteApp());
 }
 
@@ -132,7 +190,6 @@ Future<void> setFinger(bool v) async {
   } catch (_) {}
 }
 
-// Tiene lo schermo acceso mentre la dettatura e' attiva (on = true) e lo rilascia dopo (on = false).
 void keepAwake(bool on) {
   try {
     if (on) {
@@ -146,14 +203,13 @@ void keepAwake(bool on) {
 Future<bool> bioAuth() async {
   try {
     return await localAuth.authenticate(
-        localizedReason: 'Sblocca NOTE-APP',
+        localizedReason: 'Sblocca NOTE-APP DEMO',
         options: const AuthenticationOptions(biometricOnly: true, stickyAuth: true));
   } catch (_) {
     return false;
   }
 }
 
-// Chiede una password di 6 caratteri (lettere e numeri). Ritorna null se annulla.
 Future<String?> askPin(BuildContext c, String title) async {
   final ctl = TextEditingController();
   String? err;
@@ -193,29 +249,6 @@ Future<String?> askPin(BuildContext c, String title) async {
   );
 }
 
-// Chiede un testo nascosto (per esempio la password di cifratura). Ritorna null se annulla.
-Future<String?> askText(BuildContext c, String title, String label) async {
-  final ctl = TextEditingController();
-  return showDialog<String>(
-    context: c,
-    builder: (ctx) => AlertDialog(
-      title: Text(title),
-      content: TextField(
-          controller: ctl,
-          autofocus: true,
-          obscureText: true,
-          autocorrect: false,
-          enableSuggestions: false,
-          decoration: InputDecoration(labelText: label, border: const OutlineInputBorder())),
-      actions: [
-        TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Annulla')),
-        TextButton(onPressed: () => Navigator.pop(ctx, ctl.text), child: const Text('OK')),
-      ],
-    ),
-  );
-}
-
-// Finestra di conferma: ritorna true solo se l'utente conferma.
 Future<bool> confirmDlg(BuildContext c, String title, String text, String yes) async {
   final r = await showDialog<bool>(
     context: c,
@@ -262,21 +295,14 @@ Future<void> disableLock(BuildContext c) async {
 }
 
 Future<void> previewSound(String k) async {
-  if (kIsWeb) return;
   try {
     await notif.show(999001, 'Prova suono', sounds[k] ?? '', notifDetails(k));
   } catch (_) {}
 }
 
-// Ritorna null se tutto ok, altrimenti il testo del problema.
 Future<String?> schedule(String key, String title, DateTime when,
     {String? text, bool ask = true}) async {
   if (when.isBefore(DateTime.now())) return null;
-  if (kIsWeb) {
-    return ask
-        ? 'I promemoria con suono non sono disponibili nella versione web: usa l\'app Android.'
-        : null;
-  }
   final a = notif.resolvePlatformSpecificImplementation<
       AndroidFlutterLocalNotificationsPlugin>();
   try {
@@ -284,7 +310,7 @@ Future<String?> schedule(String key, String title, DateTime when,
       if (!ask) return 'Notifiche disattivate';
       await a?.requestNotificationsPermission();
       if (await a?.areNotificationsEnabled() == false) {
-        return 'Le notifiche sono disattivate per NOTE-APP: attivale dalle impostazioni del telefono.';
+        return 'Le notifiche sono disattivate per NOTE-APP DEMO: attivale dalle impostazioni del telefono.';
       }
     }
   } catch (_) {}
@@ -312,10 +338,9 @@ Future<String?> schedule(String key, String title, DateTime when,
   }
   return exact
       ? null
-      : 'Promemoria salvato, ma Android non consente sveglie precise: attiva "Sveglie e promemoria" per NOTE-APP nelle impostazioni, altrimenti puo\' arrivare in ritardo.';
+      : 'Promemoria salvato, ma Android non consente sveglie precise: attiva "Sveglie e promemoria" per NOTE-APP DEMO nelle impostazioni.';
 }
 
-// true se 'b' e' la continuazione/revisione di 'a' (stessa frase); false se e' una frase nuova.
 bool sameUtterance(String a, String b) {
   final x = a.toLowerCase(), y = b.toLowerCase();
   final m = x.length < y.length ? x.length : y.length;
@@ -356,7 +381,6 @@ Widget hl(String text, String q, TextStyle st, {int? maxLines}) {
       text: TextSpan(style: st, children: spans));
 }
 
-// ---- date e ore ----
 DateTime? dt(dynamic v) {
   if (v == null) return null;
   try {
@@ -370,11 +394,33 @@ String fmtDT(DateTime d) =>
     '${d.day.toString().padLeft(2, '0')}/${d.month.toString().padLeft(2, '0')}/${d.year} '
     '${d.hour.toString().padLeft(2, '0')}:${d.minute.toString().padLeft(2, '0')}';
 
+Future<void> exportBackup(BuildContext c) async {
+  try {
+    final activeNotes = localNotes.where((n) => n['deleted_at'] == null).toList();
+    final payload = {
+      'app': 'NOTE-APP DEMO',
+      'exported_at': DateTime.now().toUtc().toIso8601String(),
+      'count': activeNotes.length,
+      'notes': activeNotes,
+    };
+    final dir = await getTemporaryDirectory();
+    final file = File('${dir.path}/noteapp_demo_backup.json');
+    await file.writeAsString(const JsonEncoder.withIndent('  ').convert(payload));
+    await Share.shareXFiles(
+      [XFile(file.path)],
+      subject: 'Backup Note NOTE-APP DEMO',
+      text: 'Ecco il file con le mie note esportate da NOTE-APP DEMO.',
+    );
+  } catch (e) {
+    if (c.mounted) toast(c, 'Esportazione non riuscita: $e');
+  }
+}
+
 class NoteApp extends StatelessWidget {
   const NoteApp({super.key});
   @override
   Widget build(BuildContext context) => MaterialApp(
-        title: 'NOTE-APP',
+        title: 'NOTE-APP DEMO',
         debugShowCheckedModeBanner: false,
         theme: ThemeData(
           useMaterial3: true,
@@ -382,11 +428,7 @@ class NoteApp extends StatelessWidget {
           scaffoldBackgroundColor: const Color(0xFFF6F3EC),
         ),
         builder: (context, child) => AppLock(child: child ?? const SizedBox()),
-        home: StreamBuilder<AuthState>(
-          stream: db.auth.onAuthStateChange,
-          builder: (_, __) =>
-              db.auth.currentSession == null ? const LoginPage() : const DeviceGate(),
-        ),
+        home: const NotesPage(),
       );
 }
 
@@ -474,30 +516,6 @@ class _LockPageState extends State<LockPage> {
     }
   }
 
-  Future<void> forgot() async {
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Password dimenticata?'),
-        content: const Text(
-            'Esci dall\'account e togli il blocco. Poi rientri con email e password dell\'account: le tue note restano al sicuro.'),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Annulla')),
-          TextButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Esci e togli blocco')),
-        ],
-      ),
-    );
-    if (ok != true) return;
-    try {
-      await secure.delete(key: 'app_pin');
-    } catch (_) {}
-    appPin = null;
-    lockedNotifier.value = false;
-    try {
-      await logout();
-    } catch (_) {}
-  }
-
   @override
   Widget build(BuildContext context) => Scaffold(
         appBar: header(),
@@ -538,12 +556,10 @@ class _LockPageState extends State<LockPage> {
                 icon: const Icon(Icons.fingerprint),
                 label: const Text('Usa impronta digitale'),
                 onPressed: finger),
-          TextButton(onPressed: forgot, child: const Text('Password dimenticata?')),
         ]),
       );
 }
 
-// Intestazione fissa e banner pubblicitario: usati da TUTTE le schermate
 PreferredSizeWidget header([List<Widget>? actions]) => AppBar(
       backgroundColor: navy,
       foregroundColor: Colors.white,
@@ -551,7 +567,7 @@ PreferredSizeWidget header([List<Widget>? actions]) => AppBar(
           fit: BoxFit.scaleDown,
           alignment: Alignment.centerLeft,
           child: Text(appTitle,
-              style: TextStyle(fontWeight: FontWeight.w800, fontSize: 17, letterSpacing: .3))),
+              style: TextStyle(fontWeight: FontWeight.w800, fontSize: 16, letterSpacing: .3))),
       actions: actions,
     );
 
@@ -567,802 +583,16 @@ Widget promoBar() => Container(
 void toast(BuildContext c, String m) =>
     ScaffoldMessenger.of(c).showSnackBar(SnackBar(content: Text(m), duration: const Duration(seconds: 7)));
 
-class UpperCaseFormatter extends TextInputFormatter {
-  @override
-  TextEditingValue formatEditUpdate(TextEditingValue o, TextEditingValue n) =>
-      n.copyWith(text: n.text.toUpperCase());
-}
-
-// ---------------- LOGIN ----------------
-// Riquadro "serve il codice di attivazione": l'email di contatto si cambia da Supabase
-// (tabella app_settings, chiave contact_email), come per PayPal.
-class ContactBox extends StatefulWidget {
-  final bool intro;
-  const ContactBox({super.key, this.intro = true});
-  @override
-  State<ContactBox> createState() => _ContactBoxState();
-}
-
-class _ContactBoxState extends State<ContactBox> {
-  String mail = '';
-
-  @override
-  void initState() {
-    super.initState();
-    load();
-  }
-
-  Future<void> load() async {
-    try {
-      final r = await db.from('app_settings').select().eq('key', 'contact_email').maybeSingle();
-      if (r != null && mounted) setState(() => mail = (r['value'] ?? '').toString().trim());
-    } catch (_) {}
-  }
-
-  @override
-  Widget build(BuildContext context) => Container(
-        padding: const EdgeInsets.all(12),
-        decoration: BoxDecoration(
-            color: const Color(0xFFFFF8DC),
-            border: Border.all(color: const Color(0xFFE6D58A)),
-            borderRadius: BorderRadius.circular(8)),
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          if (widget.intro) ...[
-            const Text('NOTE-APP richiede un codice di attivazione, che ti viene chiesto dopo il primo accesso.'),
-            const SizedBox(height: 6),
-          ],
-          if (mail.isEmpty)
-            const Text('Se non ce l\'hai, chiedilo a chi ti ha invitato.')
-          else ...[
-            const Text('Se non ce l\'hai, scrivimi a questa email:'),
-            SelectableText(mail, style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 16)),
-            TextButton.icon(
-                icon: const Icon(Icons.copy, size: 16),
-                label: const Text('Copia email'),
-                onPressed: () {
-                  Clipboard.setData(ClipboardData(text: mail));
-                  toast(context, 'Email copiata.');
-                }),
-          ],
-        ]),
-      );
-}
-
-class LoginPage extends StatefulWidget {
-  const LoginPage({super.key});
-  @override
-  State<LoginPage> createState() => _LoginPageState();
-}
-
-class _LoginPageState extends State<LoginPage> {
-  final email = TextEditingController(), pass = TextEditingController();
-  bool busy = false;
-
-  Future<void> go(bool signup) async {
-    setState(() => busy = true);
-    try {
-      if (signup) {
-        await db.auth.signUp(email: email.text.trim(), password: pass.text);
-        if (db.auth.currentSession == null && mounted) {
-          toast(context, 'Account creato. Conferma l\'email se richiesto, poi accedi.');
-        }
-      } else {
-        await db.auth.signInWithPassword(email: email.text.trim(), password: pass.text);
-      }
-    } on AuthException catch (e) {
-      if (mounted) toast(context, e.message);
-    }
-    if (mounted) setState(() => busy = false);
-  }
-
-  @override
-  Widget build(BuildContext context) => Scaffold(
-        appBar: header(),
-        bottomNavigationBar: promoBar(),
-        body: ListView(padding: const EdgeInsets.all(24), children: [
-          const SizedBox(height: 24),
-          const Text('Accedi per ritrovare le tue note',
-              style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700)),
-          const SizedBox(height: 20),
-          TextField(
-              controller: email,
-              keyboardType: TextInputType.emailAddress,
-              decoration: const InputDecoration(labelText: 'Email', border: OutlineInputBorder())),
-          const SizedBox(height: 12),
-          TextField(
-              controller: pass,
-              obscureText: true,
-              decoration: const InputDecoration(labelText: 'Password', border: OutlineInputBorder())),
-          const SizedBox(height: 20),
-          FilledButton(onPressed: busy ? null : () => go(false), child: const Text('Accedi')),
-          TextButton(onPressed: busy ? null : () => go(true), child: const Text('Crea account')),
-          const SizedBox(height: 24),
-          const ContactBox(),
-        ]),
-      );
-}
-
-// ------------- CODICE ATTIVAZIONE -------------
-// ---------------- CIFRATURA END-TO-END ----------------
-// Titolo, testo e sezioni delle note si cifrano SUL DISPOSITIVO (AES-256-GCM).
-// Supabase vede solo dati illeggibili. La chiave delle note (dek) e' protetta
-// dalla password di cifratura e dal codice di recupero, che non lasciano mai il dispositivo.
-// Modalita': 'enc' = tutte le note cifrate, 'some' = cifra l'utente nota per nota
-// (lucchetto nell'editor), 'plain' = note non cifrate.
-final aes = AesGcm.with256bits();
-SecretKey? dek;
-String cryptoMode = 'enc';
-const kdfIters = 300000;
-const recIters = 20000;
-const recAlphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-
-// Le tre modalita' (codice, titolo, spiegazione)
-const modeOptions = <List<String>>[
-  ['enc', 'Tutte le note cifrate', 'Ogni nota viene cifrata sul tuo dispositivo.'],
-  ['some', 'Scelgo io nota per nota', 'Nell\'editor di ogni nota c\'è un lucchetto: lo accendi solo per le note da proteggere.'],
-  ['plain', 'Nessuna nota cifrata', 'Le note sono leggibili da chi ha accesso al server.'],
-];
-String modeTitle() => cryptoMode == 'enc'
-    ? 'Note cifrate'
-    : cryptoMode == 'some'
-        ? 'Cifratura a scelta'
-        : 'Note non cifrate';
-String modeSub() => cryptoMode == 'enc'
-    ? 'Tutte le note sono cifrate: solo tu puoi leggerle.'
-    : cryptoMode == 'some'
-        ? 'Cifri tu le note una per una (lucchetto nell\'editor).'
-        : 'Chi ha accesso al server può leggerle.';
-IconData modeIcon() => cryptoMode == 'enc'
-    ? Icons.lock
-    : cryptoMode == 'some'
-        ? Icons.enhanced_encryption
-        : Icons.lock_open;
-
-String b64(List<int> b) => base64Encode(b);
-List<int> unb64(String s) => base64Decode(s);
-String fmtCode(String c) => [for (var i = 0; i < c.length; i += 5) c.substring(i, i + 5)].join('-');
-String normCode(String c) => c.toUpperCase().replaceAll(RegExp(r'[^A-Z0-9]'), '');
-
-Future<List<int>> _kdf(List<dynamic> a) async {
-  final k = await Pbkdf2(macAlgorithm: Hmac.sha256(), iterations: a[2] as int, bits: 256)
-      .deriveKeyFromPassword(password: a[0] as String, nonce: List<int>.from(a[1] as List));
-  return k.extractBytes();
-}
-
-Future<SecretKey> deriveKek(String pass, List<int> salt, int iters) async {
-  final args = <dynamic>[pass, salt, iters];
-  final bytes = kIsWeb ? await _kdf(args) : await compute(_kdf, args);
-  return SecretKey(bytes);
-}
-
-Future<String> sealBytes(SecretKey k, List<int> data) async {
-  final box = await aes.encrypt(data, secretKey: k);
-  return b64(box.concatenation());
-}
-
-Future<List<int>> openBytes(SecretKey k, String s) async {
-  final box = SecretBox.fromConcatenation(unb64(s), nonceLength: 12, macLength: 16);
-  return aes.decrypt(box, secretKey: k);
-}
-
-String? _uid() => db.auth.currentUser?.id;
-
-Future<void> cacheDek(SecretKey k) async {
-  dek = k;
-  try {
-    await secure.write(key: 'dek_${_uid()}', value: b64(await k.extractBytes()));
-  } catch (_) {}
-}
-
-Future<bool> loadCachedDek() async {
-  try {
-    final v = await secure.read(key: 'dek_${_uid()}');
-    if (v == null) return false;
-    dek = SecretKey(unb64(v));
-    return true;
-  } catch (_) {
-    return false;
-  }
-}
-
-Future<void> logout() async {
-  try {
-    await secure.delete(key: 'dek_${_uid()}');
-  } catch (_) {}
-  dek = null;
-  await db.auth.signOut();
-}
-
-// enc = true: cifra titolo, testo e sezioni. enc = false: la nota resta in chiaro.
-Future<Map<String, dynamic>> encRow(Map<String, dynamic> d, bool enc) async {
-  if (!enc) return d;
-  if (dek == null) throw 'chiave di cifratura mancante';
-  final payload = jsonEncode({'title': d['title'], 'body': d['body'], 'sections': d['sections']});
-  final box = await aes.encrypt(utf8.encode(payload), secretKey: dek!);
-  return {...d, 'title': '', 'body': 'enc1:${b64(box.concatenation())}', 'sections': <dynamic>[]};
-}
-
-// Se la nota e' cifrata e si legge, aggiunge '_enc': true (serve per il lucchetto).
-Future<Map<String, dynamic>> decRow(Map<String, dynamic> r) async {
-  final body = (r['body'] ?? '').toString();
-  if (!body.startsWith('enc1:')) return r;
-  try {
-    final box = SecretBox.fromConcatenation(unb64(body.substring(5)), nonceLength: 12, macLength: 16);
-    final p = jsonDecode(utf8.decode(await aes.decrypt(box, secretKey: dek!)));
-    return {...r, 'title': p['title'] ?? '', 'body': p['body'] ?? '', 'sections': p['sections'], '_enc': true};
-  } catch (_) {
-    return {...r, 'title': 'Nota non leggibile', 'body': '', 'sections': <dynamic>[], '_locked': true};
-  }
-}
-
-// Salva la modalita' scelta (la riga in user_keys esiste gia' in tutti i casi in cui si arriva qui).
-Future<void> saveMode(String m) async {
-  await db.from('user_keys').update({'mode': m}).eq('user_id', db.auth.currentUser!.id);
-  cryptoMode = m;
-}
-
-// Rilegge la modalita' dal server (utile se e' stata cambiata da un altro dispositivo).
-// Ritorna false se serve una chiave che questo dispositivo non ha.
-Future<bool> syncMode() async {
-  try {
-    final r = await db.from('user_keys').select().maybeSingle();
-    if (r == null) return true;
-    final m = (r['mode'] ?? 'enc').toString();
-    if (m != 'plain' && dek == null) await loadCachedDek();
-    cryptoMode = m;
-    return m == 'plain' || dek != null;
-  } catch (_) {
-    return true;
-  }
-}
-
-// Cestino: tiene al massimo trashMax note, cancella per sempre le piu' vecchie in piu'.
 Future<void> purgeTrash() async {
-  try {
-    final r = await db
-        .from('notes')
-        .select('id')
-        .filter('deleted_at', 'not.is', null)
-        .order('deleted_at', ascending: false);
-    if (r.length > trashMax) {
-      final ids = <Object>[];
-      for (final x in r.skip(trashMax)) {
-        ids.add(x['id'] as Object);
-      }
-      await db.from('notes').delete().inFilter('id', ids);
-    }
-  } catch (_) {}
-}
-
-class CryptoGate extends StatefulWidget {
-  const CryptoGate({super.key});
-  @override
-  State<CryptoGate> createState() => _CryptoGateState();
-}
-
-class _CryptoGateState extends State<CryptoGate> {
-  Map<String, dynamic>? keys;
-  late Future<int> st = _init();
-
-  // 0 = pronto, 1 = primo avvio (crea password), 2 = chiede la password, 3 = errore di rete
-  Future<int> _init() async {
-    try {
-      final r = await db.from('user_keys').select().maybeSingle();
-      keys = r == null ? null : Map<String, dynamic>.from(r);
-      if (keys == null) return 1;
-      cryptoMode = (keys!['mode'] ?? 'enc').toString();
-      if (cryptoMode == 'plain') return 0;
-      if (dek != null || await loadCachedDek()) return 0;
-      return 2;
-    } catch (_) {
-      return 3;
-    }
-  }
-
-  void redo() => setState(() => st = _init());
-
-  @override
-  Widget build(BuildContext context) => FutureBuilder<int>(
-        future: st,
-        builder: (_, s) {
-          if (!s.hasData) {
-            return Scaffold(
-                appBar: header(), body: const Center(child: CircularProgressIndicator()));
-          }
-          switch (s.data!) {
-            case 0:
-              return const NotesPage();
-            case 1:
-              return CryptoChoicePage(onDone: redo);
-            case 2:
-              return CryptoUnlockPage(keys: keys!, onDone: redo);
-            default:
-              return Scaffold(
-                  appBar: header(),
-                  body: Center(
-                      child: Column(mainAxisSize: MainAxisSize.min, children: [
-                    const Text('Impossibile leggere le chiavi. Controlla la connessione.'),
-                    const SizedBox(height: 12),
-                    FilledButton(onPressed: redo, child: const Text('Riprova')),
-                  ])));
-          }
-        },
-      );
-}
-
-class CryptoChoicePage extends StatefulWidget {
-  final VoidCallback onDone;
-  const CryptoChoicePage({super.key, required this.onDone});
-  @override
-  State<CryptoChoicePage> createState() => _CryptoChoicePageState();
-}
-
-class _CryptoChoicePageState extends State<CryptoChoicePage> {
-  bool setup = false, busy = false;
-  String setupMode = 'enc';
-  String? err;
-
-  Future<void> choosePlain() async {
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Continuare senza cifrare?'),
-        content: const Text(
-            'Le tue note resteranno leggibili da chi ha accesso al server. Potrai attivare la cifratura più tardi dalle Impostazioni.'),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Annulla')),
-          TextButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Continua senza cifrare')),
-        ],
-      ),
-    );
-    if (ok != true) return;
-    setState(() {
-      busy = true;
-      err = null;
-    });
-    try {
-      await db.from('user_keys').upsert({'user_id': db.auth.currentUser!.id, 'mode': 'plain'});
-      cryptoMode = 'plain';
-      widget.onDone();
-      return;
-    } catch (e) {
-      err = 'Salvataggio non riuscito: $e';
-    }
-    if (mounted) setState(() => busy = false);
-  }
-
-  Widget box(IconData ic, String title, String text, Widget button) => Card(
-      margin: const EdgeInsets.only(bottom: 16),
-      child: Padding(
-          padding: const EdgeInsets.all(16),
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Row(children: [
-              Icon(ic, color: navy),
-              const SizedBox(width: 8),
-              Expanded(
-                  child: Text(title,
-                      style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800))),
-            ]),
-            const SizedBox(height: 8),
-            Text(text),
-            const SizedBox(height: 12),
-            button,
-          ])));
-
-  @override
-  Widget build(BuildContext context) {
-    if (setup) {
-      return CryptoSetupPage(
-          mode: setupMode, onDone: widget.onDone, onBack: () => setState(() => setup = false));
-    }
-    return Scaffold(
-      appBar: header([IconButton(icon: const Icon(Icons.logout), onPressed: () => logout())]),
-      bottomNavigationBar: promoBar(),
-      body: ListView(padding: const EdgeInsets.all(24), children: [
-        const Text('Come vuoi proteggere le tue note?',
-            textAlign: TextAlign.center,
-            style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700)),
-        const SizedBox(height: 16),
-        box(
-            Icons.lock,
-            'Tutte le note cifrate (consigliato)',
-            'Le note vengono cifrate sul tuo dispositivo prima di essere salvate online. Nessuno può leggerle: né io, né chi gestisce il server, né un programma di recupero.\n\n'
-                'L\'unica chiave è una password di cifratura di almeno 12 caratteri, scelta da te. Ti darò anche un codice di recupero. '
-                'Scrivi la password e il codice su carta e conservali in un posto sicuro: se li perdi tutti e due, le note non si potranno recuperare in nessun modo.',
-            FilledButton(
-                onPressed: busy
-                    ? null
-                    : () => setState(() {
-                          setupMode = 'enc';
-                          setup = true;
-                        }),
-                child: const Text('Cifra tutte le mie note'))),
-        box(
-            Icons.enhanced_encryption,
-            'Scelgo io nota per nota',
-            'Nell\'editor di ogni nota trovi un lucchetto: lo accendi solo per le note da proteggere (per esempio password o dati riservati), le altre restano in chiaro.\n\n'
-                'Per le note cifrate valgono le stesse regole: password di cifratura di almeno 12 caratteri e codice di recupero da conservare.',
-            FilledButton.tonal(
-                onPressed: busy
-                    ? null
-                    : () => setState(() {
-                          setupMode = 'some';
-                          setup = true;
-                        }),
-                child: const Text('Cifro solo alcune note'))),
-        box(
-            Icons.lock_open,
-            'Note non cifrate',
-            'Le note restano leggibili da chi ha accesso al server, per esempio chi gestisce il servizio e il suo fornitore. '
-                'Non serve nessuna password in più e non c\'è il rischio di perdere le note dimenticandola.\n\n'
-                'Sconsigliato se scrivi dati riservati: codici, password, dati bancari.',
-            OutlinedButton(
-                onPressed: busy ? null : choosePlain, child: const Text('Non cifrare'))),
-        const Text(
-            'Potrai cambiare scelta quando vuoi dalle Impostazioni, anche togliendo la cifratura.',
-            style: TextStyle(fontSize: 12, color: Colors.black54)),
-        if (err != null) Text(err!, style: const TextStyle(color: Colors.red)),
-        if (busy) const Padding(padding: EdgeInsets.only(top: 12), child: Center(child: CircularProgressIndicator())),
-      ]),
-    );
+  final trashed = localNotes.where((n) => n['deleted_at'] != null).toList()
+    ..sort((a, b) => (b['deleted_at'] ?? '').compareTo(a['deleted_at'] ?? ''));
+  if (trashed.length > trashMax) {
+    final toRemove = trashed.skip(trashMax).map((e) => e['id']).toSet();
+    localNotes.removeWhere((n) => toRemove.contains(n['id']));
+    await saveLocalNotes();
   }
 }
 
-class CryptoSetupPage extends StatefulWidget {
-  final VoidCallback onDone;
-  final VoidCallback? onBack;
-  final String mode; // 'enc' oppure 'some'
-  const CryptoSetupPage({super.key, required this.onDone, this.onBack, this.mode = 'enc'});
-  @override
-  State<CryptoSetupPage> createState() => _CryptoSetupPageState();
-}
-
-class _CryptoSetupPageState extends State<CryptoSetupPage> {
-  final p1 = TextEditingController();
-  final p2 = TextEditingController();
-  bool busy = false, saved = false;
-  String? err, recovery;
-  List<int>? salt1, salt2, dekBytes;
-  String? wrapPass, wrapRec;
-
-  Future<void> create() async {
-    if (p1.text.length < 12) {
-      setState(() => err = 'Servono almeno 12 caratteri.');
-      return;
-    }
-    if (p1.text != p2.text) {
-      setState(() => err = 'Le due password non coincidono.');
-      return;
-    }
-    setState(() {
-      busy = true;
-      err = null;
-    });
-    try {
-      final rnd = Random.secure();
-      final code = List.generate(20, (_) => recAlphabet[rnd.nextInt(recAlphabet.length)]).join();
-      salt1 = SecretKeyData.random(length: 16).bytes;
-      salt2 = SecretKeyData.random(length: 16).bytes;
-      dekBytes = SecretKeyData.random(length: 32).bytes;
-      final kp = await deriveKek(p1.text, salt1!, kdfIters);
-      final kr = await deriveKek(code, salt2!, recIters);
-      wrapPass = await sealBytes(kp, dekBytes!);
-      wrapRec = await sealBytes(kr, dekBytes!);
-      recovery = code;
-    } catch (e) {
-      err = 'Errore: $e';
-    }
-    if (mounted) setState(() => busy = false);
-  }
-
-  Future<void> finish() async {
-    setState(() {
-      busy = true;
-      err = null;
-    });
-    try {
-      await db.from('user_keys').upsert({
-        'user_id': db.auth.currentUser!.id,
-        'mode': widget.mode,
-        'salt_pass': b64(salt1!),
-        'wrap_pass': wrapPass,
-        'salt_rec': b64(salt2!),
-        'wrap_rec': wrapRec,
-      });
-      cryptoMode = widget.mode;
-      await cacheDek(SecretKey(dekBytes!));
-      widget.onDone();
-      return;
-    } catch (e) {
-      err = 'Salvataggio non riuscito: $e';
-    }
-    if (mounted) setState(() => busy = false);
-  }
-
-  Widget pf(TextEditingController c, String label) => Padding(
-      padding: const EdgeInsets.only(bottom: 12),
-      child: TextField(
-          controller: c,
-          obscureText: true,
-          autocorrect: false,
-          enableSuggestions: false,
-          decoration: InputDecoration(labelText: label, border: const OutlineInputBorder())));
-
-  List<Widget> form() => [
-        const SizedBox(height: 16),
-        const Icon(Icons.enhanced_encryption, size: 48, color: navy),
-        const SizedBox(height: 12),
-        const Text('Scegli la password di cifratura',
-            textAlign: TextAlign.center,
-            style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700)),
-        const SizedBox(height: 8),
-        const Text(
-            'Scrivi una password di almeno 12 caratteri. Meglio una frase lunga e non ovvia, per esempio tre parole a caso. '
-            'Non è la password di accesso e non viene mai inviata a nessuno.'),
-        const SizedBox(height: 8),
-        const Text(
-            'Attenzione: è l\'unica chiave delle tue note cifrate. Se la perdi, e perdi anche il codice di recupero che ti mostrerò al prossimo passaggio, '
-            'nessuno potrà più recuperarle.',
-            style: TextStyle(fontWeight: FontWeight.w600)),
-        const SizedBox(height: 16),
-        pf(p1, 'Password di cifratura (almeno 12 caratteri)'),
-        pf(p2, 'Ripeti la password di cifratura'),
-        if (err != null) Text(err!, style: const TextStyle(color: Colors.red)),
-        const SizedBox(height: 12),
-        busy
-            ? const Center(child: CircularProgressIndicator())
-            : FilledButton(onPressed: create, child: const Text('Continua')),
-        if (busy)
-          const Padding(
-              padding: EdgeInsets.only(top: 8),
-              child: Text('Attendi qualche secondo…', textAlign: TextAlign.center)),
-        if (widget.onBack != null)
-          TextButton(onPressed: busy ? null : widget.onBack, child: const Text('Indietro')),
-      ];
-
-  List<Widget> showCode() => [
-        const SizedBox(height: 16),
-        const Icon(Icons.vpn_key, size: 48, color: navy),
-        const SizedBox(height: 12),
-        const Text('Codice di recupero',
-            textAlign: TextAlign.center,
-            style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700)),
-        const SizedBox(height: 8),
-        const Text(
-            'Scrivilo su carta o salvalo in un posto sicuro, FUORI da questa app. Ti serve se dimentichi la password di cifratura. Non verrà mostrato di nuovo.'),
-        const SizedBox(height: 16),
-        Container(
-            padding: const EdgeInsets.all(16),
-            decoration: BoxDecoration(
-                color: Colors.white,
-                border: Border.all(color: navy),
-                borderRadius: BorderRadius.circular(8)),
-            child: SelectableText(fmtCode(recovery!),
-                textAlign: TextAlign.center,
-                style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w800, letterSpacing: 1))),
-        TextButton.icon(
-            icon: const Icon(Icons.copy),
-            label: const Text('Copia'),
-            onPressed: () {
-              Clipboard.setData(ClipboardData(text: fmtCode(recovery!)));
-              toast(context, 'Codice copiato.');
-            }),
-        CheckboxListTile(
-            value: saved,
-            onChanged: (v) => setState(() => saved = v == true),
-            title: const Text('Ho salvato il codice in un posto sicuro'),
-            controlAffinity: ListTileControlAffinity.leading,
-            contentPadding: EdgeInsets.zero),
-        if (err != null) Text(err!, style: const TextStyle(color: Colors.red)),
-        const SizedBox(height: 12),
-        busy
-            ? const Center(child: CircularProgressIndicator())
-            : FilledButton(onPressed: saved ? finish : null, child: const Text('Fine')),
-      ];
-
-  @override
-  Widget build(BuildContext context) => Scaffold(
-        appBar: header([IconButton(icon: const Icon(Icons.logout), onPressed: () => logout())]),
-        bottomNavigationBar: promoBar(),
-        body: ListView(
-            padding: const EdgeInsets.all(24), children: recovery == null ? form() : showCode()),
-      );
-}
-
-class CryptoUnlockPage extends StatefulWidget {
-  final Map<String, dynamic> keys;
-  final VoidCallback onDone;
-  const CryptoUnlockPage({super.key, required this.keys, required this.onDone});
-  @override
-  State<CryptoUnlockPage> createState() => _CryptoUnlockPageState();
-}
-
-class _CryptoUnlockPageState extends State<CryptoUnlockPage> {
-  final pass = TextEditingController();
-  final code = TextEditingController();
-  final n1 = TextEditingController();
-  final n2 = TextEditingController();
-  bool rec = false, busy = false;
-  String? err;
-
-  Future<void> unlockPass() async {
-    setState(() {
-      busy = true;
-      err = null;
-    });
-    try {
-      final kek = await deriveKek(pass.text, unb64(widget.keys['salt_pass']), kdfIters);
-      final bytes = await openBytes(kek, widget.keys['wrap_pass']);
-      await cacheDek(SecretKey(bytes));
-      widget.onDone();
-      return;
-    } catch (_) {
-      err = 'Password di cifratura sbagliata.';
-    }
-    if (mounted) setState(() => busy = false);
-  }
-
-  Future<void> unlockRec() async {
-    if (n1.text.length < 12) {
-      setState(() => err = 'La nuova password deve avere almeno 12 caratteri.');
-      return;
-    }
-    if (n1.text != n2.text) {
-      setState(() => err = 'Le due password non coincidono.');
-      return;
-    }
-    setState(() {
-      busy = true;
-      err = null;
-    });
-    try {
-      final kek = await deriveKek(normCode(code.text), unb64(widget.keys['salt_rec']), recIters);
-      final bytes = await openBytes(kek, widget.keys['wrap_rec']);
-      final s1 = SecretKeyData.random(length: 16).bytes;
-      final kp = await deriveKek(n1.text, s1, kdfIters);
-      final wp = await sealBytes(kp, bytes);
-      await db
-          .from('user_keys')
-          .update({'salt_pass': b64(s1), 'wrap_pass': wp}).eq('user_id', db.auth.currentUser!.id);
-      await cacheDek(SecretKey(bytes));
-      widget.onDone();
-      return;
-    } catch (_) {
-      err = 'Codice di recupero sbagliato (o salvataggio non riuscito).';
-    }
-    if (mounted) setState(() => busy = false);
-  }
-
-  Widget pf(TextEditingController c, String label, {bool hide = true}) => Padding(
-      padding: const EdgeInsets.only(bottom: 12),
-      child: TextField(
-          controller: c,
-          obscureText: hide,
-          autocorrect: false,
-          enableSuggestions: false,
-          decoration: InputDecoration(labelText: label, border: const OutlineInputBorder())));
-
-  @override
-  Widget build(BuildContext context) => Scaffold(
-        appBar: header([IconButton(icon: const Icon(Icons.logout), onPressed: () => logout())]),
-        bottomNavigationBar: promoBar(),
-        body: ListView(padding: const EdgeInsets.all(24), children: [
-          const SizedBox(height: 16),
-          const Icon(Icons.enhanced_encryption, size: 48, color: navy),
-          const SizedBox(height: 12),
-          Text(rec ? 'Usa il codice di recupero' : 'Inserisci la password di cifratura',
-              textAlign: TextAlign.center,
-              style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w700)),
-          const SizedBox(height: 8),
-          Text(rec
-              ? 'Inserisci il codice di recupero e scegli una nuova password di cifratura (almeno 12 caratteri).'
-              : 'Serve una volta su ogni nuovo dispositivo o browser.'),
-          const SizedBox(height: 16),
-          if (!rec) pf(pass, 'Password di cifratura'),
-          if (rec) ...[
-            pf(code, 'Codice di recupero', hide: false),
-            pf(n1, 'Nuova password di cifratura'),
-            pf(n2, 'Ripeti la nuova password'),
-          ],
-          if (err != null) Text(err!, style: const TextStyle(color: Colors.red)),
-          const SizedBox(height: 12),
-          busy
-              ? const Center(child: CircularProgressIndicator())
-              : FilledButton(
-                  onPressed: rec ? unlockRec : unlockPass,
-                  child: Text(rec ? 'Recupera' : 'Sblocca')),
-          if (busy)
-            const Padding(
-                padding: EdgeInsets.only(top: 8),
-                child: Text('Attendi qualche secondo…', textAlign: TextAlign.center)),
-          TextButton(
-              onPressed: () => setState(() {
-                    rec = !rec;
-                    err = null;
-                  }),
-              child: Text(rec ? 'Torna alla password' : 'Password dimenticata? Usa il codice di recupero')),
-        ]),
-      );
-}
-
-class DeviceGate extends StatefulWidget {
-  const DeviceGate({super.key});
-  @override
-  State<DeviceGate> createState() => _DeviceGateState();
-}
-
-class _DeviceGateState extends State<DeviceGate> {
-  late Future<bool> check = _check();
-  Future<bool> _check() async {
-    // la licenza e' legata all'account: basta una attivazione (telefono, web o PC)
-    final r = await db.from('devices').select();
-    return r.isNotEmpty;
-  }
-
-  @override
-  Widget build(BuildContext context) => FutureBuilder<bool>(
-        future: check,
-        builder: (_, s) {
-          if (!s.hasData) {
-            return Scaffold(
-                appBar: header(),
-                body: const Center(child: CircularProgressIndicator()));
-          }
-          if (s.data!) return const CryptoGate();
-          return ActivationPage(onDone: () => setState(() => check = _check()));
-        },
-      );
-}
-
-class ActivationPage extends StatefulWidget {
-  final VoidCallback onDone;
-  const ActivationPage({super.key, required this.onDone});
-  @override
-  State<ActivationPage> createState() => _ActivationPageState();
-}
-
-class _ActivationPageState extends State<ActivationPage> {
-  final code = TextEditingController();
-  Future<void> activate() async {
-    final ok = await db.rpc('activate_device',
-        params: {'p_code': code.text.trim().toUpperCase(), 'p_device': deviceId});
-    if (!mounted) return;
-    if (ok == true) {
-      widget.onDone();
-    } else {
-      toast(context, 'Codice non valido o già usato.');
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) => Scaffold(
-        appBar: header([
-          IconButton(icon: const Icon(Icons.logout), onPressed: () => logout())
-        ]),
-        bottomNavigationBar: promoBar(),
-        body: ListView(padding: const EdgeInsets.all(24), children: [
-          const SizedBox(height: 24),
-          const Text('Codice di attivazione',
-              style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700)),
-          const SizedBox(height: 8),
-          const Text('Inserisci il codice che ti ha dato AHT. Resterà legato al tuo account e vale su tutti i tuoi dispositivi (telefono, web, PC).'),
-          const SizedBox(height: 20),
-          TextField(
-              controller: code,
-              textCapitalization: TextCapitalization.characters,
-              inputFormatters: [UpperCaseFormatter()],
-              autocorrect: false,
-              enableSuggestions: false,
-              decoration: const InputDecoration(labelText: 'Codice', border: OutlineInputBorder())),
-          const SizedBox(height: 16),
-          FilledButton(onPressed: activate, child: const Text('Attiva')),
-          const SizedBox(height: 24),
-          const ContactBox(intro: false),
-        ]),
-      );
-}
-
-// ---------------- ELENCO NOTE ----------------
 List<Map<String, dynamic>> sectionMaps(Map<String, dynamic> n) {
   final raw = n['sections'];
   if (raw is List && raw.isNotEmpty) {
@@ -1384,6 +614,7 @@ List<Map<String, dynamic>> sectionMaps(Map<String, dynamic> n) {
   ];
 }
 
+// ---------------- ELENCO NOTE ----------------
 class NotesPage extends StatefulWidget {
   const NotesPage({super.key});
   @override
@@ -1391,79 +622,20 @@ class NotesPage extends StatefulWidget {
 }
 
 class _NotesPageState extends State<NotesPage> {
-  List<Map<String, dynamic>> notes = [];
   int? filter;
   String q = '';
-  String paypal = '';
-  bool loading = true;
 
   @override
   void initState() {
     super.initState();
-    load();
-    loadSettings();
-    WidgetsBinding.instance.addPostFrameCallback((_) => checkWelcome());
+    refresh();
   }
 
-  // Messaggio di benvenuto scritto da AHT in Supabase (activation_codes.welcome_msg):
-  // il server lo consegna UNA volta sola (take_welcome) e lo segna come visto.
-  Future<void> checkWelcome() async {
-    try {
-      final r = await db.rpc('take_welcome');
-      if (r is! String || r.trim().isEmpty || !mounted) return;
-      await showDialog(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          icon: const Icon(Icons.card_giftcard, color: navy, size: 36),
-          title: const Text('Un messaggio per te'),
-          content: SingleChildScrollView(child: Text(r.trim())),
-          actions: [FilledButton(onPressed: () => Navigator.pop(ctx), child: const Text('OK'))],
-        ),
-      );
-    } catch (_) {}
-  }
-
-  Future<void> loadSettings() async {
-    try {
-      final r = await db.from('app_settings').select().eq('key', 'paypal_email').maybeSingle();
-      if (r != null && mounted) setState(() => paypal = (r['value'] ?? '').toString().trim());
-    } catch (_) {}
-  }
-
-  Future<void> load() async {
-    // la modalita' di cifratura puo' essere stata cambiata da un altro dispositivo
-    final keyOk = await syncMode();
-    try {
-      final r = await db
-          .from('notes')
-          .select()
-          .filter('deleted_at', 'is', null)
-          .order('updated_at', ascending: false);
-      final list = <Map<String, dynamic>>[];
-      for (final x in r) {
-        final m = Map<String, dynamic>.from(x);
-        if (cryptoMode == 'enc' && dek != null && !(m['body'] ?? '').toString().startsWith('enc1:')) {
-          // nota vecchia in chiaro (modalita' "tutte cifrate"): la cifro ora, una volta sola
-          try {
-            final e = await encRow(m, true);
-            await db
-                .from('notes')
-                .update({'title': e['title'], 'body': e['body'], 'sections': e['sections']}).eq('id', m['id']);
-          } catch (_) {}
-        }
-        list.add(await decRow(m));
-      }
-      notes = list;
-    } catch (e) {
-      if (mounted) toast(context, 'Impossibile leggere le note: $e');
-    }
-    if (mounted) setState(() => loading = false);
-    if (!keyOk && mounted) {
-      toast(context,
-          'La cifratura è stata cambiata da un altro dispositivo: esci e rientra per inserire la password di cifratura.');
-    }
-    // ripristina i promemoria anche su un telefono nuovo (e applica il suono scelto)
-    for (final n in notes) {
+  Future<void> refresh() async {
+    await checkDemoStatus();
+    await loadLocalNotes();
+    if (mounted) setState(() {});
+    for (final n in localNotes.where((x) => x['deleted_at'] == null)) {
       try {
         await notif.cancel(nid(n['id']));
       } catch (_) {}
@@ -1478,239 +650,56 @@ class _NotesPageState extends State<NotesPage> {
     }
   }
 
-  // ---- finestra di attesa (per le operazioni lunghe) ----
-  Future<T> busyRun<T>(Future<T> Function() f) async {
-    showDialog(
-        context: context,
-        barrierDismissible: false,
-        builder: (_) => const PopScope(canPop: false, child: Center(child: CircularProgressIndicator())));
-    try {
-      return await f();
-    } finally {
-      if (mounted) Navigator.of(context, rootNavigator: true).pop();
-    }
-  }
-
-  // Chiede la password di cifratura e la verifica. Ritorna la chiave delle note, o null.
-  Future<SecretKey?> checkPassword(String title) async {
-    final pw = await askText(context, title, 'Password di cifratura');
-    if (pw == null || pw.isEmpty || !mounted) return null;
-    try {
-      final SecretKey k = await busyRun<SecretKey>(() async {
-        final r = await db.from('user_keys').select().maybeSingle();
-        if (r == null || r['wrap_pass'] == null) throw 'chiavi non trovate';
-        final kek = await deriveKek(pw, unb64(r['salt_pass']), kdfIters);
-        return SecretKey(await openBytes(kek, r['wrap_pass']));
-      });
-      return k;
-    } catch (_) {
-      if (mounted) toast(context, 'Password di cifratura sbagliata.');
-      return null;
-    }
-  }
-
-  // Cifra tutte le note ancora in chiaro (anche quelle nel cestino).
-  Future<void> encryptAll() async {
-    final r = await db.from('notes').select();
-    for (final x in r) {
-      final m = Map<String, dynamic>.from(x);
-      if ((m['body'] ?? '').toString().startsWith('enc1:')) continue;
-      final e = await encRow(m, true);
-      await db
-          .from('notes')
-          .update({'title': e['title'], 'body': e['body'], 'sections': e['sections']}).eq('id', m['id']);
-    }
-  }
-
-  // Togli la cifratura: decifra tutte le note (anche quelle nel cestino) e passa a "non cifrate".
-  Future<void> removeEncryption() async {
-    final yes = await confirmDlg(
-        context,
-        'Togliere la cifratura?',
-        'Tutte le note (anche quelle nel cestino) verranno salvate in chiaro e saranno leggibili da chi ha accesso al server. Potrai riattivare la cifratura quando vuoi.',
-        'Togli cifratura');
-    if (!yes || !mounted) return;
-    final k = await checkPassword('Password di cifratura');
-    if (k == null || !mounted) return;
-    await cacheDek(k);
-    try {
-      final bool done = await busyRun<bool>(() async {
-        final r = await db.from('notes').select();
-        final rows = <Map<String, dynamic>>[];
-        for (final x in r) {
-          final m = Map<String, dynamic>.from(x);
-          if ((m['body'] ?? '').toString().startsWith('enc1:')) {
-            final d = await decRow(m);
-            if (d['_locked'] == true) return false;
-            rows.add(d);
-          }
-        }
-        for (final d in rows) {
-          await db
-              .from('notes')
-              .update({'title': d['title'], 'body': d['body'], 'sections': d['sections']}).eq('id', d['id']);
-        }
-        await saveMode('plain');
-        return true;
-      });
-      if (!mounted) return;
-      toast(
-          context,
-          done
-              ? 'Cifratura tolta: ora le note sono in chiaro.'
-              : 'Alcune note non si leggono con questa chiave: operazione annullata, non è stato cambiato nulla.');
-    } catch (e) {
-      if (mounted) toast(context, 'Operazione non riuscita: $e');
-    }
-  }
-
-  // Riattiva la cifratura partendo da "non cifrate" (target: 'enc' oppure 'some').
-  Future<void> enableMode(String target) async {
-    Map<String, dynamic>? r;
-    try {
-      final x = await db.from('user_keys').select().maybeSingle();
-      r = x == null ? null : Map<String, dynamic>.from(x);
-    } catch (e) {
-      if (mounted) toast(context, 'Impossibile leggere le chiavi: $e');
-      return;
-    }
-    final hasKeys = r != null && r['wrap_pass'] != null;
-    if (hasKeys) {
-      // le chiavi esistono gia': basta la password di cifratura di prima
-      final k = await checkPassword('Password di cifratura');
-      if (k == null || !mounted) return;
-      await cacheDek(k);
-      try {
-        await busyRun<void>(() async {
-          if (target == 'enc') await encryptAll();
-          await saveMode(target);
-        });
-        if (mounted) toast(context, 'Cifratura attivata.');
-      } catch (e) {
-        if (mounted) toast(context, 'Operazione non riuscita: $e');
-      }
-      return;
-    }
-    // mai cifrato prima: si crea la password e il codice di recupero
-    await Navigator.push(
-        context,
-        MaterialPageRoute(
-            builder: (c) => CryptoSetupPage(
-                mode: target, onDone: () => Navigator.pop(c), onBack: () => Navigator.pop(c))));
-    if (!mounted) return;
-    if (cryptoMode != target || dek == null) return; // l'utente ha annullato
-    if (target == 'enc') {
-      try {
-        await busyRun<void>(encryptAll);
-      } catch (e) {
-        if (mounted) toast(context, 'Operazione non riuscita: $e');
-        return;
-      }
-    }
-    if (mounted) toast(context, 'Cifratura attivata.');
-  }
-
-  // Cambia modalita' di cifratura (target: 'enc', 'some' o 'plain').
-  Future<void> changeMode(String target) async {
-    if (target == cryptoMode) return;
-    if (target == 'plain') {
-      await removeEncryption();
-      return;
-    }
-    if (cryptoMode == 'plain') {
-      await enableMode(target);
-      return;
-    }
-    if (target == 'some') {
-      final yes = await confirmDlg(
-          context,
-          'Cifratura a scelta',
-          'Le note già cifrate restano cifrate. Da ora decidi tu, nota per nota, con il lucchetto nell\'editor.',
-          'Conferma');
-      if (!yes || !mounted) return;
-      try {
-        await saveMode('some');
-        if (mounted) toast(context, 'Ora scegli tu quali note cifrare.');
-      } catch (e) {
-        if (mounted) toast(context, 'Operazione non riuscita: $e');
-      }
-    } else {
-      final yes = await confirmDlg(context, 'Cifrare tutte le note?',
-          'Tutte le note (anche quelle nel cestino) verranno cifrate.', 'Cifra tutto');
-      if (!yes || !mounted) return;
-      try {
-        await busyRun<void>(() async {
-          await encryptAll();
-          await saveMode('enc');
-        });
-        if (mounted) toast(context, 'Ora tutte le note sono cifrate.');
-      } catch (e) {
-        if (mounted) toast(context, 'Operazione non riuscita: $e');
-      }
-    }
-  }
-
-  Future<void> chooseMode(VoidCallback refresh) async {
-    final t = await showDialog<String>(
-      context: context,
-      builder: (ctx) => SimpleDialog(
-        title: const Text('Cifratura delle note'),
-        children: [
-          for (final o in modeOptions)
-            SimpleDialogOption(
-              onPressed: () => Navigator.pop(ctx, o[0]),
-              child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                Icon(
-                    cryptoMode == o[0] ? Icons.radio_button_checked : Icons.radio_button_unchecked,
-                    color: navy),
-                const SizedBox(width: 10),
-                Expanded(
-                    child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                  Text(o[1], style: const TextStyle(fontWeight: FontWeight.w800)),
-                  Text(o[2], style: const TextStyle(fontSize: 12, color: Colors.black54)),
-                ])),
-              ]),
-            ),
-        ],
-      ),
-    );
-    if (t == null || !mounted) return;
-    await changeMode(t);
-    refresh();
-  }
-
   Future<void> open([Map<String, dynamic>? n]) async {
-    if (n != null && n['_locked'] == true) {
-      toast(context, 'Questa nota non si può leggere con la tua chiave di cifratura.');
-      return;
-    }
     await Navigator.push(context, MaterialPageRoute(builder: (_) => EditorPage(note: n)));
-    load();
+    refresh();
   }
 
   Future<void> openTrash() async {
     await Navigator.push(context, MaterialPageRoute(builder: (_) => const TrashPage()));
-    load();
+    refresh();
   }
 
   Future<void> testNotifica() async {
-    final err = await schedule('test-prova', 'Prova NOTE-APP',
+    final err = await schedule('test-prova', 'Prova NOTE-APP DEMO',
         DateTime.now().add(const Duration(seconds: 15)));
     if (!mounted) return;
-    toast(context, err ?? 'Prova programmata: tra 15 secondi deve suonare. Puoi anche bloccare lo schermo.');
+    toast(context, err ?? 'Prova programmata: tra 15 secondi deve suonare.');
   }
 
-  Future<void> soundDialog() async {
+  Future<void> settingsDialog() async {
     await showDialog(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setS) => AlertDialog(
-          title: const Text('Impostazioni'),
+          title: const Text('Impostazioni DEMO'),
           content: SingleChildScrollView(
-            child: Column(mainAxisSize: MainAxisSize.min, children: [
-              const Align(
-                  alignment: Alignment.centerLeft,
-                  child: Text('Blocco app', style: TextStyle(fontWeight: FontWeight.w800))),
+            child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: Colors.amber.shade100,
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: Colors.amber.shade400),
+                ),
+                child: const Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Text('Funzioni esclusive Versione Completa:', style: TextStyle(fontWeight: FontWeight.w800, color: navy)),
+                  SizedBox(height: 4),
+                  Text('• Crittografia End-to-End AES-256 (disattivata nella Demo)', style: TextStyle(fontSize: 12)),
+                  Text('• Salvataggio su Server Cloud e sincronizzazione multi-dispositivo (in Demo le note restano solo su questo telefono)', style: TextStyle(fontSize: 12)),
+                ]),
+              ),
+              const SizedBox(height: 12),
+              const Text('Backup & Trasferimento', style: TextStyle(fontWeight: FontWeight.w800)),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.upload_file, color: navy),
+                title: const Text('Esporta archivio note'),
+                subtitle: const Text('Salva o invia il file delle note per la versione completa'),
+                onTap: () => exportBackup(ctx),
+              ),
+              const Divider(),
+              const Text('Blocco app', style: TextStyle(fontWeight: FontWeight.w800)),
               SwitchListTile(
                   contentPadding: EdgeInsets.zero,
                   title: const Text('Password di accesso'),
@@ -1739,22 +728,7 @@ class _NotesPageState extends State<NotesPage> {
                           }
                         : null),
               const Divider(),
-              const Align(
-                  alignment: Alignment.centerLeft,
-                  child: Text('Cifratura note', style: TextStyle(fontWeight: FontWeight.w800))),
-              ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  leading: Icon(modeIcon()),
-                  title: Text(modeTitle()),
-                  subtitle: Text(modeSub()),
-                  trailing: TextButton(
-                      onPressed: () => chooseMode(() => setS(() {})),
-                      child: const Text('Cambia'))),
-              if (!kIsWeb) ...[
-              const Divider(),
-              const Align(
-                  alignment: Alignment.centerLeft,
-                  child: Text('Notifiche', style: TextStyle(fontWeight: FontWeight.w800))),
+              const Text('Notifiche', style: TextStyle(fontWeight: FontWeight.w800)),
               SwitchListTile(
                   contentPadding: EdgeInsets.zero,
                   title: const Text('Vibrazione'),
@@ -1788,32 +762,56 @@ class _NotesPageState extends State<NotesPage> {
                     Navigator.pop(ctx);
                     testNotifica();
                   }),
-              ],
             ]),
           ),
           actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Chiudi'))],
         ),
       ),
     );
-    load();
+    refresh();
   }
 
-  void donateDialog() {
+  void supportDialog() {
     showDialog(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Donate me'),
-        content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-          const Text('Se NOTE-APP ti piace puoi offrirmi un caffè, anche solo 1 €, con PayPal a questa email:'),
-          const SizedBox(height: 12),
-          SelectableText(paypal, style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 16)),
-        ]),
+        title: const Text('Versione Completa & Supporto'),
+        content: SingleChildScrollView(
+          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+            const Text(
+              'Nella versione completa ottieni:\n'
+              '• Nessuna scadenza (illimitata)\n'
+              '• Crittografia End-to-End AES-256\n'
+              '• Salvataggio su Server Cloud e recupero su altri dispositivi',
+              style: TextStyle(fontSize: 13),
+            ),
+            const SizedBox(height: 12),
+            const Text(
+              'Se vuoi sostenere lo sviluppo con una donazione libera su PayPal o chiedere informazioni sulla versione completa, scrivi a:',
+              style: TextStyle(fontSize: 13),
+            ),
+            const SizedBox(height: 8),
+            SelectableText(paypalEmail, style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 16, color: navy)),
+            const SizedBox(height: 12),
+            const Text(
+              'Puoi anche esportare subito tutte le tue note dalle Impostazioni per non perderle.',
+              style: TextStyle(fontSize: 12, color: Colors.black54),
+            ),
+          ]),
+        ),
         actions: [
+          TextButton.icon(
+              icon: const Icon(Icons.upload_file),
+              onPressed: () {
+                Navigator.pop(ctx);
+                exportBackup(context);
+              },
+              label: const Text('Esporta note')),
           TextButton(
               onPressed: () {
-                Clipboard.setData(ClipboardData(text: paypal));
+                Clipboard.setData(const ClipboardData(text: paypalEmail));
                 Navigator.pop(ctx);
-                toast(context, 'Email copiata. Grazie!');
+                toast(context, 'Email copiata!');
               },
               child: const Text('Copia email')),
           TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Chiudi')),
@@ -1825,44 +823,71 @@ class _NotesPageState extends State<NotesPage> {
   @override
   Widget build(BuildContext context) {
     final ql = q.trim().toLowerCase();
-    final shown = notes
+    final active = localNotes.where((n) => n['deleted_at'] == null).toList()
+      ..sort((a, b) => (b['updated_at'] ?? '').compareTo(a['updated_at'] ?? ''));
+    final shown = active
         .where((n) =>
             (filter == null || n['color'] == filter) &&
             (ql.isEmpty || '${n['title'] ?? ''} ${n['body'] ?? ''}'.toLowerCase().contains(ql)))
         .toList();
+
     return Scaffold(
       appBar: header([
+        IconButton(icon: const Icon(Icons.upload_file), tooltip: 'Esporta note', onPressed: () => exportBackup(context)),
         IconButton(icon: const Icon(Icons.delete_outline), tooltip: 'Cestino', onPressed: openTrash),
-        IconButton(icon: const Icon(Icons.settings), tooltip: 'Impostazioni (blocco, cifratura, suono e vibrazione)', onPressed: soundDialog),
-        IconButton(icon: const Icon(Icons.logout), onPressed: () => logout())
+        IconButton(icon: const Icon(Icons.settings), tooltip: 'Impostazioni', onPressed: settingsDialog),
       ]),
       bottomNavigationBar: Column(mainAxisSize: MainAxisSize.min, children: [
-        if (paypal.isNotEmpty)
-          InkWell(
-            onTap: donateDialog,
-            child: Container(
-              height: 36,
-              width: double.infinity,
-              color: const Color(0xFFFFF0B3),
-              alignment: Alignment.center,
-              child: const Row(mainAxisAlignment: MainAxisAlignment.center, children: [
-                Icon(Icons.favorite, size: 16, color: Colors.red),
-                SizedBox(width: 6),
-                Text('Donate me: offrimi un caffè', style: TextStyle(fontWeight: FontWeight.w700, color: navy)),
-              ]),
-            ),
+        InkWell(
+          onTap: supportDialog,
+          child: Container(
+            height: 38,
+            width: double.infinity,
+            color: const Color(0xFFFFF0B3),
+            alignment: Alignment.center,
+            child: const Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+              Icon(Icons.star, size: 17, color: Colors.deepOrange),
+              SizedBox(width: 6),
+              Text('Versione Completa & Supporta lo sviluppo', style: TextStyle(fontWeight: FontWeight.w800, color: navy, fontSize: 13)),
+            ]),
           ),
+        ),
         promoBar(),
       ]),
-      floatingActionButton: FloatingActionButton.extended(
-          backgroundColor: navy,
-          foregroundColor: Colors.white,
-          onPressed: () => open(),
-          icon: const Icon(Icons.add),
-          label: const Text('Nuova nota')),
+      floatingActionButton: isDemoExpired
+          ? null
+          : FloatingActionButton.extended(
+              backgroundColor: navy,
+              foregroundColor: Colors.white,
+              onPressed: () => open(),
+              icon: const Icon(Icons.add),
+              label: const Text('Nuova nota')),
       body: Column(children: [
+        Container(
+          width: double.infinity,
+          color: isDemoExpired ? Colors.red.shade100 : Colors.blue.shade50,
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          child: Row(children: [
+            Icon(isDemoExpired ? Icons.lock_clock : Icons.timer, color: navy, size: 20),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                demoClockTampered
+                    ? 'DEMO BLOCCATA: rilevata modifica all\'orologio di sistema. Puoi solo leggere ed esportare.'
+                    : isDemoExpired
+                        ? 'DEMO SCADUTA: puoi leggere ed esportare le tue note.'
+                        : 'DEMO: $demoDaysLeft giorni rimasti • Solo memoria locale (no crittografia/cloud).',
+                style: const TextStyle(fontWeight: FontWeight.w700, color: navy, fontSize: 12),
+              ),
+            ),
+            TextButton(
+              onPressed: () => exportBackup(context),
+              child: const Text('Esporta'),
+            ),
+          ]),
+        ),
         Padding(
-          padding: const EdgeInsets.fromLTRB(10, 10, 10, 0),
+          padding: const EdgeInsets.fromLTRB(10, 8, 10, 0),
           child: TextField(
             onChanged: (v) => setState(() => q = v),
             decoration: InputDecoration(
@@ -1896,52 +921,49 @@ class _NotesPageState extends State<NotesPage> {
           ]),
         ),
         Expanded(
-          child: loading
-              ? const Center(child: CircularProgressIndicator())
-              : shown.isEmpty
-                  ? const Center(child: Text('Nessuna nota trovata.'))
-                  : GridView.builder(
-                      padding: const EdgeInsets.fromLTRB(10, 10, 10, 90),
-                      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                          crossAxisCount: 2, mainAxisSpacing: 10, crossAxisSpacing: 10),
-                      itemCount: shown.length,
-                      itemBuilder: (_, i) {
-                        final n = shown[i];
-                        final hasRem = sectionMaps(n).any((m) => m['remind'] == true);
-                        final nsec = sectionMaps(n).length;
-                        final upd = dt(n['updated_at']);
-                        return InkWell(
-                          onTap: () => open(n),
-                          child: Container(
-                            padding: const EdgeInsets.all(12),
-                            decoration: BoxDecoration(
-                                color: noteColors[(n['color'] ?? 0) % noteColors.length],
-                                borderRadius: BorderRadius.circular(6)),
-                            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                              Row(children: [
-                                Expanded(
-                                    child: hl(
-                                        (n['title'] ?? '').toString().isEmpty ? 'Senza titolo' : n['title'],
-                                        ql,
-                                        const TextStyle(fontWeight: FontWeight.w800, color: Colors.black87),
-                                        maxLines: 1)),
-                                if (cryptoMode == 'some' && n['_enc'] == true) const Icon(Icons.lock, size: 16),
-                                if (nsec > 1) const Icon(Icons.call_split, size: 16),
-                                if (hasRem) const Icon(Icons.alarm, size: 16),
-                              ]),
-                              const SizedBox(height: 6),
-                              Expanded(
-                                  child: hl(snippet(n['body'] ?? '', ql), ql,
-                                      const TextStyle(height: 1.3, color: Colors.black87))),
-                              if (upd != null)
-                                Padding(
-                                    padding: const EdgeInsets.only(top: 4),
-                                    child: Text('Agg. ${fmtDT(upd)}',
-                                        style: const TextStyle(fontSize: 10, color: Colors.black54))),
-                            ]),
-                          ),
-                        );
-                      }),
+          child: shown.isEmpty
+              ? const Center(child: Text('Nessuna nota trovata.'))
+              : GridView.builder(
+                  padding: const EdgeInsets.fromLTRB(10, 10, 10, 90),
+                  gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                      crossAxisCount: 2, mainAxisSpacing: 10, crossAxisSpacing: 10),
+                  itemCount: shown.length,
+                  itemBuilder: (_, i) {
+                    final n = shown[i];
+                    final hasRem = sectionMaps(n).any((m) => m['remind'] == true);
+                    final nsec = sectionMaps(n).length;
+                    final upd = dt(n['updated_at']);
+                    return InkWell(
+                      onTap: () => open(n),
+                      child: Container(
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                            color: noteColors[(n['color'] ?? 0) % noteColors.length],
+                            borderRadius: BorderRadius.circular(6)),
+                        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                          Row(children: [
+                            Expanded(
+                                child: hl(
+                                    (n['title'] ?? '').toString().isEmpty ? 'Senza titolo' : n['title'],
+                                    ql,
+                                    const TextStyle(fontWeight: FontWeight.w800, color: Colors.black87),
+                                    maxLines: 1)),
+                            if (nsec > 1) const Icon(Icons.call_split, size: 16),
+                            if (hasRem) const Icon(Icons.alarm, size: 16),
+                          ]),
+                          const SizedBox(height: 6),
+                          Expanded(
+                              child: hl(snippet(n['body'] ?? '', ql), ql,
+                                  const TextStyle(height: 1.3, color: Colors.black87))),
+                          if (upd != null)
+                            Padding(
+                                padding: const EdgeInsets.only(top: 4),
+                                child: Text('Agg. ${fmtDT(upd)}',
+                                    style: const TextStyle(fontSize: 10, color: Colors.black54))),
+                        ]),
+                      ),
+                    );
+                  }),
         ),
       ]),
     );
@@ -1956,128 +978,96 @@ class TrashPage extends StatefulWidget {
 }
 
 class _TrashPageState extends State<TrashPage> {
-  List<Map<String, dynamic>> items = [];
-  bool loading = true;
-
-  @override
-  void initState() {
-    super.initState();
-    load();
-  }
-
-  Future<void> load() async {
-    try {
-      final r = await db
-          .from('notes')
-          .select()
-          .filter('deleted_at', 'not.is', null)
-          .order('deleted_at', ascending: false);
-      final list = <Map<String, dynamic>>[];
-      for (final x in r) {
-        list.add(await decRow(Map<String, dynamic>.from(x)));
-      }
-      items = list;
-    } catch (e) {
-      if (mounted) toast(context, 'Impossibile leggere il cestino: $e');
-    }
-    if (mounted) setState(() => loading = false);
-  }
-
   Future<void> restore(Map<String, dynamic> n) async {
-    try {
-      await db.from('notes').update({'deleted_at': null}).eq('id', n['id']);
-    } catch (e) {
-      if (mounted) toast(context, 'Ripristino non riuscito: $e');
+    if (isDemoExpired) {
+      toast(context, 'Demo scaduta: ripristino non disponibile.');
       return;
     }
+    n['deleted_at'] = null;
+    await saveLocalNotes();
     if (mounted) toast(context, 'Nota ripristinata.');
-    load();
+    setState(() {});
   }
 
   Future<void> eraseOne(Map<String, dynamic> n) async {
     final yes = await confirmDlg(context, 'Eliminare per sempre?',
         'Questa nota sarà cancellata definitivamente e non si potrà recuperare.', 'Elimina');
     if (!yes || !mounted) return;
-    try {
-      await db.from('notes').delete().eq('id', n['id']);
-    } catch (e) {
-      if (mounted) toast(context, 'Eliminazione non riuscita: $e');
-      return;
-    }
-    load();
+    localNotes.removeWhere((x) => x['id'] == n['id']);
+    await saveLocalNotes();
+    setState(() {});
   }
 
-  Future<void> emptyAll() async {
+  Future<void> emptyAll(int count) async {
     final yes = await confirmDlg(context, 'Svuotare il cestino?',
-        'Tutte le ${items.length} note nel cestino saranno cancellate per sempre.', 'Svuota');
+        'Tutte le $count note nel cestino saranno cancellate per sempre.', 'Svuota');
     if (!yes || !mounted) return;
-    try {
-      await db.from('notes').delete().filter('deleted_at', 'not.is', null);
-    } catch (e) {
-      if (mounted) toast(context, 'Svuotamento non riuscito: $e');
-      return;
-    }
+    localNotes.removeWhere((x) => x['deleted_at'] != null);
+    await saveLocalNotes();
     if (mounted) toast(context, 'Cestino svuotato.');
-    load();
+    setState(() {});
   }
 
   @override
-  Widget build(BuildContext context) => Scaffold(
-        appBar: header(),
-        bottomNavigationBar: promoBar(),
-        body: loading
-            ? const Center(child: CircularProgressIndicator())
-            : Column(children: [
-                Padding(
-                    padding: const EdgeInsets.all(12),
-                    child: Row(children: [
-                      Expanded(
-                          child: Text(
-                              'Cestino: ${items.length} di $trashMax note.\nOltre $trashMax, le più vecchie si cancellano da sole.',
-                              style: const TextStyle(fontWeight: FontWeight.w600))),
-                      FilledButton.icon(
-                          icon: const Icon(Icons.delete_forever),
-                          label: const Text('Svuota'),
-                          onPressed: items.isEmpty ? null : emptyAll),
-                    ])),
-                Expanded(
-                    child: items.isEmpty
-                        ? const Center(child: Text('Il cestino è vuoto.'))
-                        : ListView.builder(
-                            padding: const EdgeInsets.fromLTRB(10, 0, 10, 20),
-                            itemCount: items.length,
-                            itemBuilder: (_, i) {
-                              final n = items[i];
-                              final dd = dt(n['deleted_at']);
-                              final title = (n['title'] ?? '').toString();
-                              return Card(
-                                  color: noteColors[(n['color'] ?? 0) % noteColors.length],
-                                  child: ListTile(
-                                    title: Text(title.isEmpty ? 'Senza titolo' : title,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: const TextStyle(fontWeight: FontWeight.w800)),
-                                    subtitle: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                                      Text((n['body'] ?? '').toString().replaceAll('\n', ' '),
-                                          maxLines: 1, overflow: TextOverflow.ellipsis),
-                                      if (dd != null)
-                                        Text('Eliminata il ${fmtDT(dd)}',
-                                            style: const TextStyle(fontSize: 11, color: Colors.black54)),
-                                    ]),
-                                    trailing: Row(mainAxisSize: MainAxisSize.min, children: [
-                                      IconButton(
-                                          icon: const Icon(Icons.restore),
-                                          tooltip: 'Ripristina',
-                                          onPressed: () => restore(n)),
-                                      IconButton(
-                                          icon: const Icon(Icons.delete_forever),
-                                          tooltip: 'Elimina per sempre',
-                                          onPressed: () => eraseOne(n)),
-                                    ]),
-                                  ));
-                            })),
-              ]),
-      );
+  Widget build(BuildContext context) {
+    final items = localNotes.where((n) => n['deleted_at'] != null).toList()
+      ..sort((a, b) => (b['deleted_at'] ?? '').compareTo(a['deleted_at'] ?? ''));
+
+    return Scaffold(
+      appBar: header(),
+      bottomNavigationBar: promoBar(),
+      body: Column(children: [
+        Padding(
+            padding: const EdgeInsets.all(12),
+            child: Row(children: [
+              Expanded(
+                  child: Text(
+                      'Cestino: ${items.length} di $trashMax note.\nOltre $trashMax, le più vecchie si cancellano da sole.',
+                      style: const TextStyle(fontWeight: FontWeight.w600))),
+              FilledButton.icon(
+                  icon: const Icon(Icons.delete_forever),
+                  label: const Text('Svuota'),
+                  onPressed: items.isEmpty ? null : () => emptyAll(items.length)),
+            ])),
+        Expanded(
+            child: items.isEmpty
+                ? const Center(child: Text('Il cestino è vuoto.'))
+                : ListView.builder(
+                    padding: const EdgeInsets.fromLTRB(10, 0, 10, 20),
+                    itemCount: items.length,
+                    itemBuilder: (_, i) {
+                      final n = items[i];
+                      final dd = dt(n['deleted_at']);
+                      final title = (n['title'] ?? '').toString();
+                      return Card(
+                          color: noteColors[(n['color'] ?? 0) % noteColors.length],
+                          child: ListTile(
+                            title: Text(title.isEmpty ? 'Senza titolo' : title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(fontWeight: FontWeight.w800)),
+                            subtitle: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                              Text((n['body'] ?? '').toString().replaceAll('\n', ' '),
+                                  maxLines: 1, overflow: TextOverflow.ellipsis),
+                              if (dd != null)
+                                Text('Eliminata il ${fmtDT(dd)}',
+                                    style: const TextStyle(fontSize: 11, color: Colors.black54)),
+                            ]),
+                            trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                              IconButton(
+                                  icon: const Icon(Icons.restore),
+                                  tooltip: 'Ripristina',
+                                  onPressed: () => restore(n)),
+                              IconButton(
+                                  icon: const Icon(Icons.delete_forever),
+                                  tooltip: 'Elimina per sempre',
+                                  onPressed: () => eraseOne(n)),
+                            ]),
+                          ));
+                    })),
+      ]),
+    );
+  }
 }
 
 // ---------------- EDITOR ----------------
@@ -2109,12 +1099,9 @@ class _EditorPageState extends State<EditorPage> with WidgetsBindingObserver {
   late String? noteId = widget.note?['id'];
   bool saving = false, deleted = false, canLeave = false;
 
-  // date della nota e lucchetto (modalita' "scelgo io")
   late DateTime? createdAt = dt(widget.note?['created_at']);
   late DateTime? updatedAt = dt(widget.note?['updated_at']);
-  late bool lockOn = widget.note?['_enc'] == true;
 
-  // dettatura
   final sp = stt.SpeechToText();
   bool listening = false;
   DateTime lastHeard = DateTime.now();
@@ -2122,7 +1109,6 @@ class _EditorPageState extends State<EditorPage> with WidgetsBindingObserver {
   int micSession = 0;
   DateTime lastStart = DateTime.fromMillisecondsSinceEpoch(0);
 
-  // ricerca nella nota
   bool searching = false;
   String sq = '';
   int cur = -1;
@@ -2155,8 +1141,8 @@ class _EditorPageState extends State<EditorPage> with WidgetsBindingObserver {
     });
   }
 
-  // ---- microfono: continua finche' non senti parole per 10 secondi o tocchi stop ----
   Future<void> toggleMic() async {
+    if (isDemoExpired) return;
     if (listening) {
       stopMic();
       return;
@@ -2179,15 +1165,13 @@ class _EditorPageState extends State<EditorPage> with WidgetsBindingObserver {
 
   void startSession() {
     if (!listening || sp.isListening) return;
-    // evita doppie partenze ravvicinate (stato + errore insieme)
     if (DateTime.now().difference(lastStart).inMilliseconds < 400) return;
     lastStart = DateTime.now();
     final s = secs[act];
-    // la base e la sessione sono fissate QUI: i risultati di sessioni vecchie vengono ignorati
     final id = ++micSession;
     var base = s.c.text;
     if (base.isNotEmpty && !base.endsWith(' ') && !base.endsWith('\n')) base = '$base ';
-    var lastW = ''; // ultime parole ricevute in questa sessione
+    var lastW = '';
     sp.listen(
       localeId: 'it_IT',
       pauseFor: const Duration(seconds: 10),
@@ -2196,10 +1180,8 @@ class _EditorPageState extends State<EditorPage> with WidgetsBindingObserver {
       onResult: (r) {
         if (id != micSession || !mounted) return;
         final w = r.recognizedWords;
-        if (w.isEmpty) return; // mai cancellare il testo con un risultato vuoto
+        if (w.isEmpty) return;
         lastHeard = DateTime.now();
-        // dopo una pausa il telefono riparte da zero con la frase nuova: la frase precedente
-        // va "congelata" nel testo, non sostituita
         if (lastW.isNotEmpty && !sameUtterance(lastW, w)) {
           base = base + lastW + ' ';
         }
@@ -2209,8 +1191,6 @@ class _EditorPageState extends State<EditorPage> with WidgetsBindingObserver {
     );
   }
 
-  // Android chiude la sessione con errori tipo 'no match' / 'timeout' quando c'e' silenzio:
-  // finche' non sono passati 10 secondi senza parole, si riparte e si continua a scrivere.
   void onSpeechError(dynamic e) {
     if (!listening) return;
     Future.delayed(const Duration(milliseconds: 400), () {
@@ -2235,8 +1215,8 @@ class _EditorPageState extends State<EditorPage> with WidgetsBindingObserver {
     if (mounted) setState(() {});
   }
 
-  // ---- promemoria per sezione ----
   Future<void> pickWhen(Sec s) async {
+    if (isDemoExpired) return;
     final now = DateTime.now();
     final d = await showDatePicker(
         context: context,
@@ -2261,8 +1241,8 @@ class _EditorPageState extends State<EditorPage> with WidgetsBindingObserver {
     });
   }
 
-  // ---- separa: nuova sezione nella stessa nota ----
   void separa() {
+    if (isDemoExpired) return;
     final s = Sec('');
     act = act + 1;
     if (act > secs.length) act = secs.length;
@@ -2272,13 +1252,12 @@ class _EditorPageState extends State<EditorPage> with WidgetsBindingObserver {
   }
 
   void removeSection(int i) {
-    if (secs.length <= 1) return;
+    if (isDemoExpired || secs.length <= 1) return;
     secs.removeAt(i);
     if (act >= secs.length) act = secs.length - 1;
     setState(() {});
   }
 
-  // ---- ricerca nella nota ----
   List<List<int>> findAll(String q) {
     final res = <List<int>>[];
     if (q.isEmpty) return res;
@@ -2309,7 +1288,6 @@ class _EditorPageState extends State<EditorPage> with WidgetsBindingObserver {
     setState(() {});
   }
 
-  // ---- salvataggio ----
   Future<void> cancelAll(String id) async {
     for (var i = 0; i < 30; i++) {
       try {
@@ -2322,6 +1300,10 @@ class _EditorPageState extends State<EditorPage> with WidgetsBindingObserver {
   }
 
   Future<void> save({bool close = true}) async {
+    if (isDemoExpired) {
+      if (close) closePage();
+      return;
+    }
     if (saving || deleted) return;
     final allEmpty = title.text.trim().isEmpty && secs.every((s) => s.c.text.trim().isEmpty);
     if (allEmpty && noteId == null) {
@@ -2339,33 +1321,42 @@ class _EditorPageState extends State<EditorPage> with WidgetsBindingObserver {
     ];
     final rems = secs.where((s) => s.remind && s.when != null).map((s) => s.when!).toList()..sort();
     final now = DateTime.now();
-    final data = {
-      'title': title.text,
-      'body': secs.map((s) => s.c.text).join('\n\n'),
-      'sections': sections,
-      'color': color,
-      'remind': rems.isNotEmpty,
-      'remind_at': rems.isEmpty ? null : rems.first.toUtc().toIso8601String(),
-      'updated_at': now.toUtc().toIso8601String(),
-    };
-    // cifrata se: modalita' "tutte" oppure modalita' "scelgo io" con il lucchetto acceso
-    final wantEnc = cryptoMode == 'enc' || (cryptoMode == 'some' && lockOn);
-    try {
-      final row = await encRow(data, wantEnc);
-      if (noteId == null) {
-        final r = await db.from('notes').insert(row).select().single();
-        noteId = r['id'];
-        createdAt = dt(r['created_at']) ?? now;
-      } else {
-        await db.from('notes').update(row).eq('id', noteId!);
+    final nowIso = now.toUtc().toIso8601String();
+
+    if (noteId == null) {
+      noteId = '${now.millisecondsSinceEpoch}_${Random().nextInt(99999)}';
+      createdAt = now;
+      localNotes.add({
+        'id': noteId,
+        'title': title.text,
+        'body': secs.map((s) => s.c.text).join('\n\n'),
+        'sections': sections,
+        'color': color,
+        'remind': rems.isNotEmpty,
+        'remind_at': rems.isEmpty ? null : rems.first.toUtc().toIso8601String(),
+        'created_at': nowIso,
+        'updated_at': nowIso,
+        'deleted_at': null,
+      });
+    } else {
+      final idx = localNotes.indexWhere((x) => x['id'] == noteId);
+      if (idx >= 0) {
+        localNotes[idx] = {
+          ...localNotes[idx],
+          'title': title.text,
+          'body': secs.map((s) => s.c.text).join('\n\n'),
+          'sections': sections,
+          'color': color,
+          'remind': rems.isNotEmpty,
+          'remind_at': rems.isEmpty ? null : rems.first.toUtc().toIso8601String(),
+          'updated_at': nowIso,
+        };
       }
-      updatedAt = now;
-      if (mounted) setState(() {});
-    } catch (e) {
-      saving = false;
-      if (mounted) toast(context, 'Salvataggio non riuscito: $e');
-      return;
     }
+    updatedAt = now;
+    await saveLocalNotes();
+    if (mounted) setState(() {});
+
     await cancelAll(noteId!);
     String? err;
     for (var i = 0; i < secs.length; i++) {
@@ -2380,25 +1371,20 @@ class _EditorPageState extends State<EditorPage> with WidgetsBindingObserver {
     if (close) closePage();
   }
 
-  // Elimina = sposta la nota nel cestino (si puo' ripristinare dal cestino)
   Future<void> remove() async {
     final yes = await confirmDlg(context, 'Spostare la nota nel cestino?',
         'Potrai ripristinarla dal Cestino. Il cestino tiene al massimo $trashMax note: oltre, le più vecchie si cancellano da sole.',
         'Sposta nel cestino');
     if (!yes) return;
     deleted = true;
-    try {
-      if (noteId != null) {
-        await db
-            .from('notes')
-            .update({'deleted_at': DateTime.now().toUtc().toIso8601String()}).eq('id', noteId!);
-        await cancelAll(noteId!);
-        await purgeTrash();
+    if (noteId != null) {
+      final idx = localNotes.indexWhere((x) => x['id'] == noteId);
+      if (idx >= 0) {
+        localNotes[idx]['deleted_at'] = DateTime.now().toUtc().toIso8601String();
+        await saveLocalNotes();
       }
-    } catch (e) {
-      deleted = false;
-      if (mounted) toast(context, 'Eliminazione non riuscita: $e');
-      return;
+      await cancelAll(noteId!);
+      await purgeTrash();
     }
     closePage();
   }
@@ -2422,6 +1408,7 @@ class _EditorPageState extends State<EditorPage> with WidgetsBindingObserver {
         TextField(
           controller: s.c,
           focusNode: s.f,
+          readOnly: isDemoExpired,
           maxLines: null,
           minLines: i == 0 ? 5 : 3,
           onTap: () => setState(() => act = i),
@@ -2434,7 +1421,7 @@ class _EditorPageState extends State<EditorPage> with WidgetsBindingObserver {
         Row(children: [
           Expanded(
             child: InkWell(
-              onTap: () => pickWhen(s),
+              onTap: isDemoExpired ? null : () => pickWhen(s),
               child: Padding(
                 padding: const EdgeInsets.symmetric(vertical: 8),
                 child: Row(children: [
@@ -2449,7 +1436,7 @@ class _EditorPageState extends State<EditorPage> with WidgetsBindingObserver {
               ),
             ),
           ),
-          if (has)
+          if (has && !isDemoExpired)
             IconButton(
                 icon: const Icon(Icons.close),
                 tooltip: 'Togli promemoria',
@@ -2457,7 +1444,7 @@ class _EditorPageState extends State<EditorPage> with WidgetsBindingObserver {
                       s.remind = false;
                       s.when = null;
                     })),
-          if (secs.length > 1)
+          if (secs.length > 1 && !isDemoExpired)
             IconButton(
                 icon: const Icon(Icons.delete_outline),
                 tooltip: 'Elimina sezione',
@@ -2477,7 +1464,7 @@ class _EditorPageState extends State<EditorPage> with WidgetsBindingObserver {
           backgroundColor: noteColors[color],
           appBar: header(),
           bottomNavigationBar: promoBar(),
-          floatingActionButton: kIsWeb
+          floatingActionButton: isDemoExpired
               ? null
               : FloatingActionButton(
                   backgroundColor: listening ? Colors.red : navy,
@@ -2485,12 +1472,14 @@ class _EditorPageState extends State<EditorPage> with WidgetsBindingObserver {
                   onPressed: toggleMic,
                   child: Icon(listening ? Icons.stop : Icons.mic)),
           body: ListView(padding: const EdgeInsets.all(16), children: [
-            if (kIsWeb)
-              const Padding(
-                  padding: EdgeInsets.only(bottom: 8),
-                  child: Text(
-                      'Dettatura vocale e promemoria con suono: non disponibili nella versione web, solo nell\'app Android.',
-                      style: TextStyle(fontSize: 12, color: Colors.black54))),
+            if (isDemoExpired)
+              Container(
+                margin: const EdgeInsets.only(bottom: 8),
+                padding: const EdgeInsets.all(8),
+                color: Colors.red.shade100,
+                child: const Text('Modalità sola lettura: la demo è scaduta.',
+                    style: TextStyle(fontWeight: FontWeight.w700, color: navy)),
+              ),
             Wrap(alignment: WrapAlignment.end, crossAxisAlignment: WrapCrossAlignment.center, spacing: 4, children: [
               if (noteId != null)
                 IconButton(icon: const Icon(Icons.delete_outline), tooltip: 'Sposta nel cestino', onPressed: remove),
@@ -2498,13 +1487,15 @@ class _EditorPageState extends State<EditorPage> with WidgetsBindingObserver {
                   icon: Icon(searching ? Icons.search_off : Icons.search),
                   tooltip: 'Cerca nella nota',
                   onPressed: () => setState(() => searching = !searching)),
-              OutlinedButton.icon(
-                  onPressed: separa, icon: const Icon(Icons.call_split), label: const Text('Separa')),
-              FilledButton.icon(
-                  style: FilledButton.styleFrom(backgroundColor: navy),
-                  onPressed: () => save(),
-                  icon: const Icon(Icons.check),
-                  label: const Text('Salva')),
+              if (!isDemoExpired) ...[
+                OutlinedButton.icon(
+                    onPressed: separa, icon: const Icon(Icons.call_split), label: const Text('Separa')),
+                FilledButton.icon(
+                    style: FilledButton.styleFrom(backgroundColor: navy),
+                    onPressed: () => save(),
+                    icon: const Icon(Icons.check),
+                    label: const Text('Salva')),
+              ],
             ]),
             if (searching)
               Row(children: [
@@ -2550,33 +1541,25 @@ class _EditorPageState extends State<EditorPage> with WidgetsBindingObserver {
                 ])),
             TextField(
                 controller: title,
+                readOnly: isDemoExpired,
                 style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w800),
                 decoration: const InputDecoration(hintText: 'Titolo', border: InputBorder.none)),
             for (var i = 0; i < secs.length; i++) sectionCard(i),
             const Divider(),
-            if (cryptoMode == 'some')
-              SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  secondary: Icon(lockOn ? Icons.lock : Icons.lock_open, color: navy),
-                  title: const Text('Cifra questa nota', style: TextStyle(fontWeight: FontWeight.w700)),
-                  subtitle: Text(lockOn
-                      ? 'Cifrata: solo tu puoi leggerla.'
-                      : 'In chiaro: leggibile da chi ha accesso al server.'),
-                  value: lockOn,
-                  onChanged: (v) => setState(() => lockOn = v)),
-            Wrap(spacing: 10, children: [
-              for (var i = 0; i < noteColors.length; i++)
-                GestureDetector(
-                  onTap: () => setState(() => color = i),
-                  child: CircleAvatar(
-                      radius: 16,
-                      backgroundColor: Colors.black54,
-                      child: CircleAvatar(
-                          radius: color == i ? 13 : 15,
-                          backgroundColor: noteColors[i],
-                          child: color == i ? const Icon(Icons.check, size: 16, color: navy) : null)),
-                ),
-            ]),
+            if (!isDemoExpired)
+              Wrap(spacing: 10, children: [
+                for (var i = 0; i < noteColors.length; i++)
+                  GestureDetector(
+                    onTap: () => setState(() => color = i),
+                    child: CircleAvatar(
+                        radius: 16,
+                        backgroundColor: Colors.black54,
+                        child: CircleAvatar(
+                            radius: color == i ? 13 : 15,
+                            backgroundColor: noteColors[i],
+                            child: color == i ? const Icon(Icons.check, size: 16, color: navy) : null)),
+                  ),
+              ]),
             const SizedBox(height: 90),
           ]),
         ),
